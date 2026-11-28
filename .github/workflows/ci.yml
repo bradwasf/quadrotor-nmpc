@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: uv sync
+      - name: Lint
+        run: uv run ruff check .
+      - name: Test (fast suite; the NMPC library is compiled with the runner's gcc)
+        run: uv run pytest -m "not slow"
+
+  viewer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Build single-file viewer
+        run: cd viewer && npm ci --no-audit --no-fund && npm run build
+      - name: The build is self-contained
+        run: |
+          test -s viewer/dist/index.html
+          if grep -qE '<script[^>]+src=|<link[^>]+href=' viewer/dist/index.html; then
+            echo "viewer/dist/index.html references external files"; exit 1
+          fi

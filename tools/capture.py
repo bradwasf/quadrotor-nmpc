@@ -1,0 +1,131 @@
+from __future__ import annotations
+
+import argparse
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from playwright.sync_api import Page, sync_playwright
+
+ROOT = Path(__file__).resolve().parents[1]
+INDEX = ROOT / "viewer" / "dist" / "index.html"
+MEDIA = ROOT / "docs" / "media"
+HERO_VIEW = ([-1.9, -2.9, 4.15], [0.45, 0.1, 2.6])
+ARGS = ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist",
+        "--enable-webgl"]
+
+
+def _open(pw, width: int, height: int, fragment: str = "") -> tuple[Page, list[str]]:
+    browser = pw.chromium.launch(args=ARGS)
+    page = browser.new_page(viewport={"width": width, "height": height}, device_scale_factor=1)
+    errors: list[str] = []
+    page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.goto(INDEX.as_uri() + fragment)
+    page.wait_for_function("window.viewer !== undefined")
+    return page, errors
+
+
+def check() -> None:
+    shots = MEDIA / "screens"
+    shots.mkdir(parents=True, exist_ok=True)
+    views = [("race", "orbit", 4.2), ("race", "chase", 4.2), ("race", "fpv", 3.0),
+             ("hover", "orbit", 3.5), ("hover", "chase", 2.4), ("speed", "orbit", 9.0),
+             ("speed", "chase", 6.2)]
+    with sync_playwright() as pw:
+        page, errors = _open(pw, 1440, 900)
+        for scenario, camera, t in views:
+            page.evaluate("([s, c]) => window.viewer.load(s, c)", [scenario, camera])
+            for k in range(40):
+                page.evaluate("([t, dt]) => window.viewer.frame(t, dt)",
+                              [t - 0.02 * (39 - k), 0.02])
+            path = shots / f"{scenario}_{camera}.png"
+            page.screenshot(path=str(path))
+            print(path)
+        pixels = page.evaluate(
+            "() => { const c = document.getElementById('scene');"
+            " const g = document.createElement('canvas'); g.width = 64; g.height = 64;"
+            " const x = g.getContext('2d'); x.drawImage(c, 0, 0, 64, 64);"
+            " const d = x.getImageData(0, 0, 64, 64).data; let s = new Set();"
+            " for (let i = 0; i < d.length; i += 4) s.add(d[i] >> 4 << 8 | d[i+1] >> 4 << 4"
+            " | d[i+2] >> 4); return s.size; }")
+        page.context.browser.close()
+    if errors:
+        sys.exit("console errors:\n" + "\n".join(errors))
+    if pixels < 8:
+        sys.exit(f"WebGL canvas looks blank ({pixels} distinct colours)")
+    print(f"viewer OK: no console errors, canvas has {pixels} distinct colour buckets")
+
+
+def _record(pw, out_dir: Path, scenario: str, camera: str, t0: float, t1: float, slow: float,
+            fps: int, size: tuple[int, int], orbit: tuple[list, list] | None = None) -> None:
+    page, errors = _open(pw, *size)
+    page.evaluate("([s, c]) => window.viewer.load(s, c)", [scenario, camera])
+    page.evaluate("() => window.viewer.ui('hud')")
+    if orbit:
+        page.evaluate("([p, t]) => window.viewer.orbit(p, t)", list(orbit))
+    dt = slow / fps
+    for _ in range(30):
+        page.evaluate("([t, dt]) => window.viewer.frame(t, dt)", [t0, 1.0 / fps])
+    n = int((t1 - t0) / dt)
+    for k in range(n):
+        page.evaluate("([t, dt]) => window.viewer.frame(t, dt)", [t0 + k * dt, dt])
+        page.screenshot(path=str(out_dir / f"f{k:05d}.png"))
+    page.context.browser.close()
+    if errors:
+        sys.exit("console errors:\n" + "\n".join(errors))
+
+
+def _ffmpeg(*args: str) -> None:
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", *args], check=True)
+
+
+def media() -> None:
+    MEDIA.mkdir(parents=True, exist_ok=True)
+    fps = 25
+    with sync_playwright() as pw, tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        hero = tmp / "hero"
+        hero.mkdir()
+        _record(pw, hero, "hover", "orbit", 1.5, 6.3, 0.5, fps, (1000, 562), orbit=HERO_VIEW)
+        palette = tmp / "palette.png"
+        vf = "fps=20,scale=800:-1:flags=lanczos"
+        _ffmpeg("-framerate", str(fps), "-i", str(hero / "f%05d.png"), "-vf",
+                f"{vf},palettegen=max_colors=128:stats_mode=diff", str(palette))
+        _ffmpeg("-framerate", str(fps), "-i", str(hero / "f%05d.png"), "-i", str(palette),
+                "-lavfi", f"{vf}[x];[x][1:v]paletteuse=dither=bayer:bayer_scale=4",
+                str(MEDIA / "hero.gif"))
+
+        clips = []
+        tour = [("hover", "orbit", 1.4, 7.0, 0.5, HERO_VIEW),
+                ("speed", "chase", 4.3, 12.0, 0.5, None),
+                ("race", "chase", 0.5, 9.5, 0.5, None)]
+        for i, (scenario, camera, t0, t1, slow, orbit) in enumerate(tour):
+            d = tmp / f"clip{i}"
+            d.mkdir()
+            _record(pw, d, scenario, camera, t0, t1, slow, fps, (1280, 720), orbit)
+            clip = tmp / f"clip{i}.mp4"
+            _ffmpeg("-framerate", str(fps), "-i", str(d / "f%05d.png"), "-c:v", "libx264",
+                    "-pix_fmt", "yuv420p", "-crf", "23", str(clip))
+            clips.append(clip)
+        listing = tmp / "list.txt"
+        listing.write_text("".join(f"file '{c}'\n" for c in clips))
+        _ffmpeg("-f", "concat", "-safe", "0", "-i", str(listing), "-c", "copy",
+                str(MEDIA / "replay.mp4"))
+    for name in ("hero.gif", "replay.mp4"):
+        print(f"{MEDIA / name}  {(MEDIA / name).stat().st_size / 1e6:.2f} MB")
+
+
+if __name__ == "__main__":
+    if shutil.which("ffmpeg") is None:
+        sys.exit("ffmpeg not found on PATH")
+    parser = argparse.ArgumentParser(
+        description="Render the 3D viewer headlessly: smoke-check it, take screenshots, and record "
+        "the README\nhero GIF and an MP4 from deterministically stepped frames.\n\n"
+        "    uv run --group media python tools/capture.py check\n"
+        "    uv run --group media python tools/capture.py media\n"
+    )
+    parser.add_argument("command", choices=("check", "media"))
+    {"check": check, "media": media}[parser.parse_args().command]()

@@ -1,0 +1,10 @@
+{
+ "runs": 200,
+ "flight_hours": 0.8514611111111112,
+ "false_alarms": 0,
+ "rate_per_hour": 0.0,
+ "rate_upper_95_per_hour": 3.523355278181948,
+ "persistence_samples_needed": 10,
+ "max_consecutive_hits": 0,
+ "crashed": 2
+}

@@ -1,0 +1,40 @@
+[project]
+name = "ftquad"
+version = "1.0.0"
+description = "Agile quadrotor flight stack (ESKF, minimum-snap, geometric control, real-time NMPC) that survives the complete loss of a rotor"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+dependencies = [
+    "numpy>=2.0",
+    "scipy>=1.13",
+    "casadi>=3.6.7",
+    "matplotlib>=3.9",
+]
+
+[project.scripts]
+ftquad = "ftquad.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.6"]
+media = ["playwright>=1.48"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ftquad"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["slow: long-running closed-loop tests (deselect with -m 'not slow')"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "NPY"]
+ignore = ["E741"]

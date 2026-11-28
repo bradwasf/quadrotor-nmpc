@@ -1,0 +1,23 @@
+{
+ "iterations": 5000,
+ "cases": {
+  "tracking, bounds inactive (warm start)": {
+   "mean_us": 131.12,
+   "max_us": 255.0,
+   "mean_ipm_iterations": 0.0
+  },
+  "1.5 m offset, bounds active (cold start)": {
+   "mean_us": 476.71,
+   "max_us": 1035.0,
+   "mean_ipm_iterations": 9.59
+  },
+  "one rotor lost (cold start)": {
+   "mean_us": 346.37,
+   "max_us": 733.0,
+   "mean_ipm_iterations": 6.0
+  }
+ },
+ "directory": "build/c_export",
+ "rti_c_lines": 351,
+ "horizon": 20
+}

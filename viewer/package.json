@@ -1,0 +1,16 @@
+{
+  "name": "ftquad-viewer",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Single-file 3D replay viewer for the ftquad flight logs",
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "three": "0.169.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.24.0"
+  }
+}
