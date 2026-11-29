@@ -11,7 +11,10 @@
 <canvas id="scene"></canvas>
 
 <header class="panel" id="top">
-  <div class="brand">ftquad <span>flight replay</span></div>
+  <div class="top-row">
+    <div class="brand">ftquad <span>flight replay</span></div>
+    <button id="panels" class="mobile-only" aria-pressed="false">Hide stats</button>
+  </div>
   <div class="tabs" id="scenarios" role="tablist"></div>
   <p id="blurb"></p>
 </header>
@@ -39,7 +42,7 @@
     <div class="seg" id="camera" aria-label="Camera"></div>
     <label class="check"><input type="checkbox" id="ghost" checked> Ghost</label>
     <div class="seg" id="rate" aria-label="Playback speed"></div>
-    <button id="panels" class="mobile-only" aria-pressed="false">Hide info</button>
+    <select id="rate-select" class="mobile-only" aria-label="Playback speed"></select>
   </div>
 </footer>
 
