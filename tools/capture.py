@@ -15,11 +15,18 @@ MEDIA = ROOT / "docs" / "media"
 HERO_VIEW = ([-1.9, -2.9, 4.15], [0.45, 0.1, 2.6])
 ARGS = ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist",
         "--enable-webgl"]
+# Hardware WebGL through ANGLE/Metal; ~10x faster than SwiftShader for 4K supersampled frames.
+GPU_ARGS = ["--use-angle=metal", "--enable-gpu", "--ignore-gpu-blocklist"]
+# sRGB frames -> bt709 limited-range YUV, tagged so browsers don't shift the colours.
+BT709 = ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]
+TO_YUV = "scale=out_color_matrix=bt709:out_range=tv:flags=lanczos+accurate_rnd+full_chroma_int,format=yuv420p"
+USE_GPU = False
 
 
-def _open(pw, width: int, height: int, fragment: str = "") -> tuple[Page, list[str]]:
-    browser = pw.chromium.launch(args=ARGS)
-    page = browser.new_page(viewport={"width": width, "height": height}, device_scale_factor=1)
+def _open(pw, width: int, height: int, fragment: str = "", scale: float = 1) -> tuple[Page, list[str]]:
+    browser = (pw.chromium.launch(channel="chromium", args=GPU_ARGS) if USE_GPU
+               else pw.chromium.launch(args=ARGS))
+    page = browser.new_page(viewport={"width": width, "height": height}, device_scale_factor=scale)
     errors: list[str] = []
     page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
     page.on("pageerror", lambda e: errors.append(str(e)))
@@ -78,6 +85,39 @@ def _record(pw, out_dir: Path, scenario: str, camera: str, t0: float, t1: float,
         sys.exit("console errors:\n" + "\n".join(errors))
 
 
+def _record_master(pw, master: Path, scenario: str, camera: str, t0: float, t1: float,
+                   slow: float, fps: int, css: tuple[int, int], size: tuple[int, int],
+                   orbit: tuple[list, list] | None = None) -> None:
+    """Frame-step one clip at 2x the output resolution and pipe it, Lanczos-downscaled, into a
+    lossless FFV1 master. The page is laid out at `css` so the HUD keeps its proportions."""
+    supersample = 2 * size[0] / css[0]
+    page, errors = _open(pw, *css, scale=supersample)
+    page.evaluate("([s, c]) => window.viewer.load(s, c)", [scenario, camera])
+    page.evaluate("() => window.viewer.ui('hud')")
+    page.evaluate("(r) => window.viewer.setPixelRatio(r)", supersample)
+    if orbit:
+        page.evaluate("([p, t]) => window.viewer.orbit(p, t)", list(orbit))
+    pipe = subprocess.Popen(
+        ["ffmpeg", "-y", "-loglevel", "error", "-f", "image2pipe", "-framerate", str(fps),
+         "-c:v", "png", "-i", "-", "-vf",
+         f"scale={size[0]}:{size[1]}:flags=lanczos+accurate_rnd+full_chroma_int",
+         "-c:v", "ffv1", "-pix_fmt", "bgr0", str(master)],
+        stdin=subprocess.PIPE)
+    dt = slow / fps
+    for _ in range(30):
+        page.evaluate("([t, dt]) => window.viewer.frame(t, dt)", [t0, 1.0 / fps])
+    n = int((t1 - t0) / dt)
+    for k in range(n):
+        page.evaluate("([t, dt]) => window.viewer.frame(t, dt)", [t0 + k * dt, dt])
+        pipe.stdin.write(page.screenshot(type="png"))
+    page.context.browser.close()
+    pipe.stdin.close()
+    if pipe.wait() != 0:
+        sys.exit("ffmpeg failed while writing the master")
+    if errors:
+        sys.exit("console errors:\n" + "\n".join(errors))
+
+
 def _ffmpeg(*args: str) -> None:
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", *args], check=True)
 
@@ -98,23 +138,27 @@ def media() -> None:
                 "-lavfi", f"{vf}[x];[x][1:v]paletteuse=dither=bayer:bayer_scale=4",
                 str(MEDIA / "hero.gif"))
 
+        # Replay tour: 1080p60, rendered at 4K and downscaled, encoded once from a lossless master.
+        tour_fps = 60
         clips = []
         tour = [("hover", "orbit", 1.4, 7.0, 0.5, HERO_VIEW),
                 ("speed", "chase", 4.3, 12.0, 0.5, None),
                 ("race", "chase", 0.5, 9.5, 0.5, None)]
         for i, (scenario, camera, t0, t1, slow, orbit) in enumerate(tour):
-            d = tmp / f"clip{i}"
-            d.mkdir()
-            _record(pw, d, scenario, camera, t0, t1, slow, fps, (1280, 720), orbit)
-            clip = tmp / f"clip{i}.mp4"
-            _ffmpeg("-framerate", str(fps), "-i", str(d / "f%05d.png"), "-c:v", "libx264",
-                    "-pix_fmt", "yuv420p", "-crf", "23", str(clip))
+            clip = tmp / f"clip{i}.mkv"
+            _record_master(pw, clip, scenario, camera, t0, t1, slow, tour_fps, (1280, 720),
+                           (1920, 1080), orbit)
             clips.append(clip)
         listing = tmp / "list.txt"
         listing.write_text("".join(f"file '{c}'\n" for c in clips))
-        _ffmpeg("-f", "concat", "-safe", "0", "-i", str(listing), "-c", "copy",
+        src = ["-f", "concat", "-safe", "0", "-i", str(listing), "-vf", TO_YUV]
+        _ffmpeg(*src, "-c:v", "libx264", "-preset", "slow", "-tune", "animation", "-crf", "20",
+                "-profile:v", "high", "-g", str(2 * tour_fps), *BT709, "-movflags", "+faststart",
                 str(MEDIA / "replay.mp4"))
-    for name in ("hero.gif", "replay.mp4"):
+        # AV1 keeps thin grid lines at ~25% fewer bytes than H.264; libvpx VP9 smears them.
+        _ffmpeg(*src, "-c:v", "libsvtav1", "-preset", "4", "-crf", "30", "-svtav1-params",
+                "tune=0", "-g", str(2 * tour_fps), *BT709, str(MEDIA / "replay.webm"))
+    for name in ("hero.gif", "replay.mp4", "replay.webm"):
         print(f"{MEDIA / name}  {(MEDIA / name).stat().st_size / 1e6:.2f} MB")
 
 
@@ -125,7 +169,10 @@ if __name__ == "__main__":
         description="Render the 3D viewer headlessly: smoke-check it, take screenshots, and record "
         "the README\nhero GIF and an MP4 from deterministically stepped frames.\n\n"
         "    uv run --group media python tools/capture.py check\n"
-        "    uv run --group media python tools/capture.py media\n"
+        "    uv run --group media python tools/capture.py media --gpu   # hardware WebGL\n"
     )
     parser.add_argument("command", choices=("check", "media"))
-    {"check": check, "media": media}[parser.parse_args().command]()
+    parser.add_argument("--gpu", action="store_true", help="render with hardware WebGL (Metal)")
+    cli = parser.parse_args()
+    USE_GPU = cli.gpu
+    {"check": check, "media": media}[cli.command]()
