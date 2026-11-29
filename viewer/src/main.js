@@ -186,6 +186,29 @@ function buildGate(x, y, z, yaw) {
   return g;
 }
 
+// The default view is tuned for a wide canvas. On narrower ones (portrait phones) back the
+// camera off along the same direction until the whole flight path is in frame.
+function fitOffset(box, centre, offset) {
+  const aspect = canvas.clientWidth / Math.max(1, canvas.clientHeight);
+  if (!(aspect < 1.5)) return offset;
+  camera.aspect = aspect;
+  camera.fov = 50;
+  camera.updateProjectionMatrix();
+  const corners = [];
+  for (let i = 0; i < 8; i++) corners.push(new THREE.Vector3(
+    i & 1 ? box.max.x : box.min.x, i & 2 ? box.max.y : box.min.y, i & 4 ? box.max.z : box.min.z));
+  const v = new THREE.Vector3();
+  let k = 1;
+  for (let step = 0; step < 12; step++) {
+    camera.position.copy(centre).addScaledVector(offset, k);
+    camera.lookAt(centre);
+    camera.updateMatrixWorld();
+    if (corners.every((c) => { v.copy(c).project(camera); return Math.abs(v.x) < 0.94 && Math.abs(v.y) < 0.9; })) break;
+    k *= 1.1;
+  }
+  return offset.multiplyScalar(k);
+}
+
 function loadScenario(id) {
   const sc = DATA.scenarios.find((s) => s.id === id) ?? DATA.scenarios[0];
   state.scenario = sc;
@@ -221,8 +244,8 @@ function loadScenario(id) {
   const centre = box.getCenter(new THREE.Vector3());
   const span = Math.max(box.getSize(new THREE.Vector3()).length(), 5);
   controls.target.copy(centre);
-  state.home = { target: centre.clone(), position: new THREE.Vector3(
-    centre.x - 0.36 * span, centre.y - 0.6 * span, centre.z + 0.34 * span + 1.0) };
+  const offset = new THREE.Vector3(-0.36 * span, -0.6 * span, 0.34 * span + 1.0);
+  state.home = { target: centre.clone(), position: centre.clone().add(fitOffset(box, centre, offset)) };
   camera.position.copy(state.home.position);
   sun.target.position.copy(centre);
   sun.position.set(centre.x + 14, centre.y - 10, 30);
@@ -370,12 +393,16 @@ function draw(dtSim, dtWall) {
   renderer.render(scene, camera);
 }
 
+// Portrait phones stack the panels around the canvas, so size everything from the canvas
+// box rather than the window.
+const STACKED = window.matchMedia("(max-width: 640px)");
 function resize() {
-  const w = window.innerWidth, h = window.innerHeight;
+  const w = canvas.clientWidth || window.innerWidth, h = canvas.clientHeight || window.innerHeight;
   renderer.setSize(w, h, false);
   lineMaterials.forEach((m) => m.resolution.set(w, h));
   camera.aspect = w / h;
   camera.updateProjectionMatrix();
+  $("touch-hint").style.top = STACKED.matches ? `${canvas.offsetTop + h - 26}px` : "";
   wake();
 }
 
@@ -439,8 +466,10 @@ if ("IntersectionObserver" in window) {
 }
 document.addEventListener("visibilitychange", () => { if (!document.hidden) wake(); });
 
+const SHORT_TITLES = { race: "Race lap", hover: "Hover failure", speed: "10 m/s failure" };
 $("scenarios").innerHTML = DATA.scenarios.map((s) =>
-  `<button role="tab" data-id="${s.id}">${s.title}</button>`).join("");
+  `<button role="tab" data-id="${s.id}" title="${s.title}"><span class="t-long">${s.title}</span>` +
+  `<span class="t-short">${SHORT_TITLES[s.id] ?? s.title}</span></button>`).join("");
 $("scenarios").addEventListener("click", (e) => {
   const b = e.target.closest("button");
   if (!b?.dataset.id) return;
@@ -448,14 +477,17 @@ $("scenarios").addEventListener("click", (e) => {
   setCamera(state.cameraMode);
   b.scrollIntoView({ block: "nearest", inline: "nearest" });
 });
-$("rate").innerHTML = [0.1, 0.25, 0.5, 1, 2].map((r) =>
-  `<button data-rate="${r}" aria-pressed="${r === 1}">${r}x</button>`).join("");
-$("rate").addEventListener("click", (e) => {
-  if (!e.target.dataset.rate) return;
-  state.rate = Number(e.target.dataset.rate);
+const RATES = [0.1, 0.25, 0.5, 1, 2];
+$("rate").innerHTML = RATES.map((r) => `<button data-rate="${r}">${r}x</button>`).join("");
+$("rate-select").innerHTML = RATES.map((r) => `<option value="${r}">${r}x</option>`).join("");
+function setRate(r) {
+  state.rate = r;
   document.querySelectorAll("#rate button").forEach((b) =>
-    b.setAttribute("aria-pressed", String(b === e.target)));
-});
+    b.setAttribute("aria-pressed", String(Number(b.dataset.rate) === r)));
+  $("rate-select").value = String(r);
+}
+$("rate").addEventListener("click", (e) => { if (e.target.dataset.rate) setRate(Number(e.target.dataset.rate)); });
+$("rate-select").addEventListener("change", (e) => setRate(Number(e.target.value)));
 $("camera").innerHTML = [["orbit", "Orbit"], ["chase", "Chase"], ["fpv", "FPV"]].map(([m, l]) =>
   `<button data-mode="${m}">${l}</button>`).join("");
 $("camera").addEventListener("click", (e) => { if (e.target.dataset.mode) setCamera(e.target.dataset.mode); });
@@ -466,8 +498,8 @@ $("ghost").addEventListener("change", (e) => { state.showGhost = e.target.checke
 $("panels").addEventListener("click", (e) => {
   const hidden = document.body.classList.toggle("panels-hidden");
   e.currentTarget.setAttribute("aria-pressed", String(hidden));
-  e.currentTarget.textContent = hidden ? "Show info" : "Hide info";
-  wake();
+  e.currentTarget.textContent = hidden ? "Show stats" : "Hide stats";
+  resize();
 });
 const bar = $("bar");
 const syncBarHeight = () => document.documentElement.style.setProperty("--bar-h", `${bar.offsetHeight}px`);
@@ -480,12 +512,13 @@ window.addEventListener("keydown", (e) => {
   if (e.key === "3") setCamera("fpv");
 });
 window.addEventListener("resize", resize);
+if ("ResizeObserver" in window) new ResizeObserver(() => resize()).observe(canvas);
 
 const opts = Object.fromEntries(new URLSearchParams(window.location.hash.slice(1)));
 resize();
 loadScenario(opts.scenario ?? DATA.scenarios[0].id);
 setCamera(opts.camera ?? "orbit");
-if (opts.rate) state.rate = Number(opts.rate);
+setRate(opts.rate ? Number(opts.rate) : 1);
 if (opts.t) state.t = Number(opts.t);
 if (opts.ui === "0") document.body.classList.add("clean");
 
