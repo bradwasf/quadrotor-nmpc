@@ -14,10 +14,22 @@ const ROTOR_SPIN = [1, -1, 1, -1];
 
 const $ = (id) => document.getElementById(id);
 const canvas = $("scene");
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, preserveDrawingBuffer: true });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+
+// Phones and tablets get a lighter profile: lower pixel-ratio cap, smaller shadow map,
+// and a frame-time governor that steps resolution down if the GPU can't keep up.
+const COARSE = window.matchMedia("(pointer: coarse)").matches;
+const LOW_POWER = COARSE || Math.min(window.screen.width, window.screen.height) < 700;
+const AUTOMATED = navigator.webdriver === true;
+const EMBEDDED = window.self !== window.top;
+let pixelRatio = Math.min(window.devicePixelRatio, LOW_POWER ? 1.5 : 2);
+
+const renderer = new THREE.WebGLRenderer({
+  canvas, antialias: true, powerPreference: LOW_POWER ? "default" : "high-performance",
+  preserveDrawingBuffer: AUTOMATED,
+});
+renderer.setPixelRatio(pixelRatio);
 renderer.shadowMap.enabled = true;
-renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.shadowMap.type = LOW_POWER ? THREE.PCFShadowMap : THREE.PCFSoftShadowMap;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.35;
 
@@ -33,11 +45,12 @@ controls.dampingFactor = 0.12;
 controls.maxPolarAngle = Math.PI * 0.495;
 controls.minDistance = 1.5;
 controls.maxDistance = 90;
+controls.addEventListener("change", () => wake());
 
 scene.add(new THREE.HemisphereLight(0xcfdcff, 0x2a2d33, 1.7));
 const sun = new THREE.DirectionalLight(0xfff1dc, 3.2);
 sun.castShadow = true;
-sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.mapSize.setScalar(LOW_POWER ? 1024 : 2048);
 sun.shadow.camera.near = 1;
 sun.shadow.camera.far = 80;
 sun.shadow.bias = -0.0005;
@@ -269,7 +282,9 @@ function updateHud(tr, s) {
       : `Rotor ${ROTOR_NAMES[tr.failRotor]} failure declared, 3-rotor mode`;
   motorEls.forEach((m, k) => {
     const lost = s.fdi > 0 && k === tr.failRotor;
-    m.fill.style.height = `${Math.min(100, (100 * s.thrust[k]) / DATA.thrustMax)}%`;
+    const pct = `${Math.min(100, (100 * s.thrust[k]) / DATA.thrustMax)}%`;
+    m.fill.style.height = pct;
+    m.fill.style.setProperty("--w", pct);
     m.value.textContent = s.thrust[k].toFixed(1);
     m.root.classList.toggle("lost", lost);
   });
@@ -307,7 +322,7 @@ function updateCamera(tr, s, dtWall) {
 function setCamera(mode) {
   state.cameraMode = mode;
   chase.ready = false;
-  controls.enabled = mode === "orbit";
+  applyTouchPolicy();
   camera.fov = mode === "fpv" ? 95 : 50;
   camera.up.set(0, 0, 1);
   camera.updateProjectionMatrix();
@@ -317,7 +332,23 @@ function setCamera(mode) {
   }
   document.querySelectorAll("#camera button").forEach((b) =>
     b.setAttribute("aria-pressed", String(b.dataset.mode === mode)));
+  wake();
 }
+
+// Embedded on a touch screen, a one-finger drag should scroll the host page, not spin the
+// camera. Orbit stays locked until the viewer is tapped, and re-locks once scrolled away.
+let touchLocked = EMBEDDED && COARSE;
+function applyTouchPolicy() {
+  const orbit = state.cameraMode === "orbit";
+  controls.enabled = orbit && !touchLocked;
+  canvas.style.touchAction = controls.enabled ? "none" : "pan-y";
+  $("touch-hint").hidden = !(orbit && touchLocked);
+}
+canvas.addEventListener("click", () => {
+  if (!touchLocked) return;
+  touchLocked = false;
+  applyTouchPolicy();
+});
 
 function draw(dtSim, dtWall) {
   let lead = null;
@@ -345,25 +376,77 @@ function resize() {
   lineMaterials.forEach((m) => m.resolution.set(w, h));
   camera.aspect = w / h;
   camera.updateProjectionMatrix();
+  wake();
 }
 
+function setPixelRatio(pr) {
+  pixelRatio = pr;
+  renderer.setPixelRatio(pr);
+  resize();
+}
+
+// Frame-time governor: after warm-up, average ~1.5 s of frames; below ~26 fps, drop the
+// pixel ratio a notch (never below 1). Skipped under automation so captures stay fixed.
+const perf = { warm: 0, sum: 0, n: 0 };
+function govern(dtWall) {
+  if (AUTOMATED || dtWall <= 0) return;
+  if (perf.warm < 45) { perf.warm += 1; return; }
+  perf.sum += dtWall;
+  perf.n += 1;
+  if (perf.n < 90) return;
+  const avg = perf.sum / perf.n;
+  perf.sum = 0;
+  perf.n = 0;
+  if (avg > 1 / 26 && pixelRatio > 1) setPixelRatio(Math.max(1, pixelRatio - 0.25));
+}
+
+// Render loop runs only while something moves: playback, orbit damping, or a short settle
+// window after any input. It stops entirely when paused, off screen, or in a hidden tab.
+let rafId = 0, settle = 0, onScreen = true;
+function wake(frames = 45) {
+  settle = Math.max(settle, frames);
+  if (!rafId && onScreen && !state.manual && !document.hidden) {
+    state.lastWall = null;
+    rafId = requestAnimationFrame(tick);
+  }
+}
+
+// rafId stays set for the whole tick, so a wake() fired from inside draw() (orbit damping)
+// only extends the settle window instead of resetting the clock or double-scheduling.
 function tick(now) {
   const dtWall = state.lastWall === null ? 0 : Math.min(0.1, (now - state.lastWall) / 1000);
   state.lastWall = now;
+  if (state.manual) { rafId = 0; return; }
+  const playing = state.playing;
   let dtSim = 0;
-  if (state.playing && !state.manual) {
+  if (playing) {
     dtSim = dtWall * state.rate;
     state.t += dtSim;
     if (state.t > state.duration + 1.0) state.t = 0;
   }
-  if (!state.manual) draw(dtSim, dtWall);
-  requestAnimationFrame(tick);
+  draw(dtSim, dtWall);
+  if (playing) govern(dtWall);
+  if (settle > 0) settle -= 1;
+  rafId = onScreen && !document.hidden && (playing || settle > 0) ? requestAnimationFrame(tick) : 0;
 }
+
+if ("IntersectionObserver" in window) {
+  new IntersectionObserver(([entry]) => {
+    onScreen = entry.isIntersecting;
+    if (onScreen) wake();
+    else if (EMBEDDED && COARSE && !touchLocked) { touchLocked = true; applyTouchPolicy(); }
+  }).observe(canvas);
+}
+document.addEventListener("visibilitychange", () => { if (!document.hidden) wake(); });
 
 $("scenarios").innerHTML = DATA.scenarios.map((s) =>
   `<button role="tab" data-id="${s.id}">${s.title}</button>`).join("");
 $("scenarios").addEventListener("click", (e) => {
-  if (e.target.dataset.id) { loadScenario(e.target.dataset.id); setCamera(state.cameraMode); }
+  const b = e.target.closest("button");
+  if (!b?.dataset.id) return;
+  loadScenario(b.dataset.id);
+  setCamera(state.cameraMode);
+  b.scrollIntoView({ block: "nearest", inline: "nearest" });
 });
 $("rate").innerHTML = [0.1, 0.25, 0.5, 1, 2].map((r) =>
   `<button data-rate="${r}" aria-pressed="${r === 1}">${r}x</button>`).join("");
@@ -376,10 +459,20 @@ $("rate").addEventListener("click", (e) => {
 $("camera").innerHTML = [["orbit", "Orbit"], ["chase", "Chase"], ["fpv", "FPV"]].map(([m, l]) =>
   `<button data-mode="${m}">${l}</button>`).join("");
 $("camera").addEventListener("click", (e) => { if (e.target.dataset.mode) setCamera(e.target.dataset.mode); });
-const setPlaying = (on) => { state.playing = on; $("play").textContent = on ? "Pause" : "Play"; };
+const setPlaying = (on) => { state.playing = on; $("play").textContent = on ? "Pause" : "Play"; wake(); };
 $("play").addEventListener("click", () => setPlaying(!state.playing));
-$("scrub").addEventListener("input", (e) => { state.t = (Number(e.target.value) / 1000) * state.duration; });
-$("ghost").addEventListener("change", (e) => { state.showGhost = e.target.checked; });
+$("scrub").addEventListener("input", (e) => { state.t = (Number(e.target.value) / 1000) * state.duration; wake(); });
+$("ghost").addEventListener("change", (e) => { state.showGhost = e.target.checked; wake(); });
+$("panels").addEventListener("click", (e) => {
+  const hidden = document.body.classList.toggle("panels-hidden");
+  e.currentTarget.setAttribute("aria-pressed", String(hidden));
+  e.currentTarget.textContent = hidden ? "Show info" : "Hide info";
+  wake();
+});
+const bar = $("bar");
+const syncBarHeight = () => document.documentElement.style.setProperty("--bar-h", `${bar.offsetHeight}px`);
+if ("ResizeObserver" in window) new ResizeObserver(syncBarHeight).observe(bar);
+syncBarHeight();
 window.addEventListener("keydown", (e) => {
   if (e.code === "Space") { e.preventDefault(); setPlaying(!state.playing); }
   if (e.key === "1") setCamera("orbit");
@@ -400,11 +493,12 @@ window.viewer = {
   duration: () => state.duration,
   ui(mode) { document.body.className = mode === "full" ? "" : mode === "hud" ? "hud-only" : "clean"; },
   load(id, cameraMode) { loadScenario(id); setCamera(cameraMode ?? "orbit"); },
-  orbit(position, target) { camera.position.fromArray(position); controls.target.fromArray(target); chase.ready = false; },
+  orbit(position, target) { camera.position.fromArray(position); controls.target.fromArray(target); chase.ready = false; wake(); },
+  setPixelRatio,
   frame(t, dt) {
     state.manual = true;
     state.t = t;
     draw(dt, dt);
   },
 };
-requestAnimationFrame(tick);
+wake();
