@@ -19,11 +19,16 @@ ARGS = ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-
 GPU_ARGS = ["--use-angle=metal", "--enable-gpu", "--ignore-gpu-blocklist"]
 # sRGB frames -> bt709 limited-range YUV, tagged so browsers don't shift the colours.
 BT709 = ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]
-TO_YUV = "scale=out_color_matrix=bt709:out_range=tv:flags=lanczos+accurate_rnd+full_chroma_int,format=yuv420p"
+TO_YUV = (
+    "scale=out_color_matrix=bt709:out_range=tv:flags=lanczos+accurate_rnd+full_chroma_int,"
+    "format=yuv420p"
+)
 USE_GPU = False
 
 
-def _open(pw, width: int, height: int, fragment: str = "", scale: float = 1) -> tuple[Page, list[str]]:
+def _open(
+    pw, width: int, height: int, fragment: str = "", scale: float = 1
+) -> tuple[Page, list[str]]:
     browser = (pw.chromium.launch(channel="chromium", args=GPU_ARGS) if USE_GPU
                else pw.chromium.launch(args=ARGS))
     page = browser.new_page(viewport={"width": width, "height": height}, device_scale_factor=scale)
